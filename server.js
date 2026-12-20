@@ -80,6 +80,18 @@ function broadcastRoom(room, obj, exceptPeerId = null) {
   }
 }
 
+// High-frequency position snapshots: drop old frame for congested clients instead of queueing lag
+function broadcastRoomVolatile(room, obj, exceptPeerId = null, maxBuffered = 32768) {
+  const raw = JSON.stringify(obj);
+  for (const [pid, m] of room.members.entries()) {
+    if (exceptPeerId && pid === exceptPeerId) continue;
+    const sock = m.ws;
+    if (sock.readyState === WebSocket.OPEN && sock.bufferedAmount <= maxBuffered) {
+      try { sock.send(raw); } catch (_) {}
+    }
+  }
+}
+
 function getRoomSummaryList() {
   const out = [];
   for (const room of rooms.values()) {
@@ -159,9 +171,12 @@ const server = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: 'Not Found' }));
 });
 
-const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
+const wss = new WebSocketServer({ server, maxPayload: 64 * 1024, perMessageDeflate: false });
 
 wss.on('connection', (ws) => {
+  if (ws._socket && typeof ws._socket.setNoDelay === 'function') {
+    try { ws._socket.setNoDelay(true); } catch (_) {}
+  }
   ws.isAlive = true;
   ws.peerId = 'P_' + Math.random().toString(36).slice(2, 10);
   ws.roomCode = null;
@@ -257,7 +272,9 @@ wss.on('connection', (ws) => {
         room.settings = sanitizeSettings(msg.settings, room.settings);
         room.status = 'racing';
         const slots = getRoomSlots(room);
-        broadcastRoom(room, { type: 'start', code: room.code, hostId: room.hostId, slots, settings: room.settings, startAt: Date.now() + 250 });
+        const startAt = Date.now() + 250;
+        const raceSeed = Math.floor(Math.random() * 2147483647) || 1;
+        broadcastRoom(room, { type: 'start', code: room.code, hostId: room.hostId, slots, settings: room.settings, startAt, raceSeed });
         broadcastLobbyRooms();
         break;
       }
@@ -277,14 +294,20 @@ wss.on('connection', (ws) => {
         const now = Date.now();
         if (now - ws.lastStateAt < 25) break; // guard <=40Hz per client
         ws.lastStateAt = now;
-        broadcastRoom(room, { type: 'state', peerId: ws.peerId, st: msg.st }, ws.peerId);
+        broadcastRoomVolatile(room, { type: 'state', peerId: ws.peerId, st: msg.st }, ws.peerId, 32768);
         break;
       }
 
       case 'cpu_states': {
         const room = rooms.get(ws.roomCode);
         if (!room || room.hostId !== ws.peerId || !Array.isArray(msg.cpus)) break;
-        broadcastRoom(room, { type: 'cpu_states', cpus: msg.cpus }, ws.peerId);
+        const now = Date.now();
+        if (now - (ws.lastCpuAt || 0) < 25) break; // guard <=40Hz
+        ws.lastCpuAt = now;
+        const out = { type: 'cpu_states', hostId: room.hostId, cpus: msg.cpus };
+        if (typeof msg.seq === 'number') out.seq = msg.seq;
+        if (typeof msg.rt === 'number') out.rt = msg.rt;
+        broadcastRoomVolatile(room, out, ws.peerId, 49152);
         break;
       }
 
